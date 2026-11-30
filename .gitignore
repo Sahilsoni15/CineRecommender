@@ -1,0 +1,36 @@
+# Large raw/intermediate data files (exceed GitHub 100MB limit or unused in production)
+similarity.pkl
+cf_similarity.pkl
+movies_explain.pkl
+movies.pkl
+movies_dict.pkl
+myenv.zip
+
+# Secrets & environment files (never leak API keys!)
+.env
+.env.*
+.streamlit/secrets.toml
+secrets.toml
+
+# Local maintenance scripts
+prefetch_cache.py
+
+# Virtual environments
+myenv/
+venv/
+.venv/
+env/
+
+# Legacy/unused experimental folders & files
+deepface/
+lightdsa/
+lightphe/
+gdown/
+emotion_worker.py
+
+# Python cache & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+.ipynb_checkpoints/

@@ -318,24 +318,52 @@ def recommend_by_emotion(genres, n=5):
 # ⚡ ONNX LIGHTNING-FAST EMOTION DETECTION (0.3s, 0 TensorFlow)
 # =============================================================
 @st.cache_resource
+def _load_emotion_model_cached(model_path: str):
+    """Load emotion ONNX model using onnxruntime, with OpenCV DNN as resilient fallback."""
+    errors = []
+
+    # Engine 1: ONNX Runtime (explicit CPU provider + conservative thread pool for Cloud containers)
+    try:
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        try:
+            sess = ort.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+        except Exception:
+            sess = ort.InferenceSession(model_path)
+        return ("ort", sess)
+    except Exception as e:
+        errors.append(f"onnxruntime: {e}")
+
+    # Engine 2: OpenCV DNN ONNX loader (produces identical logits without onnxruntime C++ binary)
+    try:
+        import cv2
+        net = cv2.dnn.readNetFromONNX(model_path)
+        return ("cv2", net)
+    except Exception as e:
+        errors.append(f"opencv-dnn: {e}")
+
+    raise RuntimeError(" | ".join(errors))
+
 def get_emotion_model():
     model_path = os.path.join(base_dir, 'emotion_model.onnx')
     if not os.path.exists(model_path):
-        return None
+        return None, f"Model file not found at {model_path}"
     try:
-        import onnxruntime as ort
-        return ort.InferenceSession(model_path)
-    except Exception:
-        return None
+        return _load_emotion_model_cached(model_path), None
+    except Exception as e:
+        return None, str(e)
 
 def analyze_emotion_fast(img_bytes):
     try:
         import warnings
         warnings.filterwarnings('ignore', category=UserWarning)
 
-        session = get_emotion_model()
-        if session is None:
-            return None, 0, {}, "Emotion model could not be loaded."
+        model_bundle, load_err = get_emotion_model()
+        if model_bundle is None:
+            return None, 0, {}, f"Emotion model could not be loaded ({load_err})."
+        engine, model = model_bundle
 
         try:
             pil_img = Image.open(io.BytesIO(img_bytes))
@@ -375,12 +403,16 @@ def analyze_emotion_fast(img_bytes):
         face_resized = np.array(face_pil, dtype=np.float32)
         face_input = np.expand_dims(np.expand_dims(face_resized, axis=0), axis=0)
 
-        input_name = session.get_inputs()[0].name
-        outputs = session.run(None, {input_name: face_input})
+        if engine == "ort":
+            input_name = model.get_inputs()[0].name
+            raw_out = model.run(None, {input_name: face_input})[0]
+        else:
+            model.setInput(face_input)
+            raw_out = model.forward()
 
         # Focus on 5 primary user emotions: neutral, happy, surprise, sad, angry
         core_indices = [0, 1, 2, 3, 4]
-        raw_scores = outputs[0][0][core_indices]
+        raw_scores = raw_out[0][core_indices]
 
         # Standard Bayesian logit calibration for training set class imbalance (FERPlus prior shift)
         class_priors = np.array([4.04, 1.69, -0.26, 3.19, -0.20], dtype=np.float32)

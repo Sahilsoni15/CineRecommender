@@ -379,6 +379,72 @@ def get_emotion_model():
     except Exception as e:
         return None, str(e)
 
+def _square_face_crop(gray: np.ndarray, x: float, y: float, w: float, h: float):
+    """Return a square 1:1 grayscale crop around a detected face box to match FERPlus aspect ratio."""
+    h_img, w_img = gray.shape
+    cx, cy = x + w / 2.0, y + h / 2.0
+    side = max(w, h)
+    x1, y1 = max(0, int(cx - side / 2.0)), max(0, int(cy - side / 2.0))
+    x2, y2 = min(w_img, int(cx + side / 2.0)), min(h_img, int(cy + side / 2.0))
+    if x2 > x1 and y2 > y1:
+        return gray[y1:y2, x1:x2]
+    return None
+
+def _detect_face_roi(rgb: np.ndarray, gray: np.ndarray):
+    """Detect largest face using YuNet (primary), face_recognition (fallback), or Haar cascade."""
+    h_img, w_img = gray.shape
+
+    # 1. YuNet neural face detector (handles glasses, tilts, and strong expressions reliably)
+    yunet_path = os.path.join(base_dir, 'face_detection_yunet_2023mar.onnx')
+    if os.path.exists(yunet_path):
+        try:
+            import cv2
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            det = cv2.FaceDetectorYN.create(yunet_path, '', (w_img, h_img), 0.5, 0.3, 5000)
+            _, faces = det.detect(bgr)
+            if faces is not None and len(faces) > 0:
+                best = max(faces, key=lambda f: f[2] * f[3])
+                roi = _square_face_crop(gray, best[0], best[1], best[2], best[3])
+                if roi is not None and roi.size > 0:
+                    return roi
+        except Exception:
+            pass
+
+    # 2. HOG detector via face_recognition (if available locally)
+    try:
+        import face_recognition
+        locs = face_recognition.face_locations(rgb)
+        if locs:
+            top, right, bottom, left = max(locs, key=lambda l: (l[2] - l[0]) * (l[1] - l[3]))
+            roi = _square_face_crop(gray, left, top, right - left, bottom - top)
+            if roi is not None and roi.size > 0:
+                return roi
+    except Exception:
+        pass
+
+    # 3. OpenCV Haar cascades fallback
+    try:
+        import cv2
+        gray_eq = cv2.equalizeHist(gray)
+        min_face = max(50, min(h_img, w_img) // 10)
+        for cascade_name in ('haarcascade_frontalface_alt2.xml', 'haarcascade_frontalface_default.xml'):
+            cascade_path = cv2.data.haarcascades + cascade_name
+            if not os.path.exists(cascade_path):
+                continue
+            face_cascade = cv2.CascadeClassifier(cascade_path)
+            faces = face_cascade.detectMultiScale(
+                gray_eq, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
+            )
+            if len(faces) > 0:
+                x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
+                roi = _square_face_crop(gray, x + w * 0.05, y + h * 0.04, w * 0.90, h * 0.92)
+                if roi is not None and roi.size > 0:
+                    return roi
+    except Exception:
+        pass
+
+    return None
+
 def analyze_emotion_fast(img_bytes):
     try:
         import warnings
@@ -397,49 +463,9 @@ def analyze_emotion_fast(img_bytes):
         except Exception:
             return None, 0, {}, "Could not decode captured photo."
 
-        h_img, w_img = gray.shape
-
-        # Detect face location accurately with face_recognition (HOG) if installed locally,
-        # else improved Haar cascade (largest face + histogram equalization), else center crop
-        face_roi = None
-        try:
-            import face_recognition
-            locs = face_recognition.face_locations(rgb)
-            if locs:
-                top, right, bottom, left = max(locs, key=lambda l: (l[2] - l[0]) * (l[1] - l[3]))
-                top, left = max(0, top), max(0, left)
-                bottom, right = min(h_img, bottom), min(w_img, right)
-                if bottom > top and right > left:
-                    face_roi = gray[top:bottom, left:right]
-        except Exception:
-            face_roi = None
-
+        face_roi = _detect_face_roi(rgb, gray)
         if face_roi is None or face_roi.size == 0:
-            try:
-                import cv2
-                gray_eq = cv2.equalizeHist(gray)
-                min_face = max(50, min(h_img, w_img) // 10)
-                for cascade_name in ('haarcascade_frontalface_alt2.xml', 'haarcascade_frontalface_default.xml'):
-                    cascade_path = cv2.data.haarcascades + cascade_name
-                    if not os.path.exists(cascade_path):
-                        continue
-                    face_cascade = cv2.CascadeClassifier(cascade_path)
-                    faces = face_cascade.detectMultiScale(
-                        gray_eq, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
-                    )
-                    if len(faces) > 0:
-                        x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
-                        mx, my = int(w * 0.06), int(h * 0.04)
-                        x1, y1 = max(0, x + mx), max(0, y + my)
-                        x2, y2 = min(w_img, x + w - mx), min(h_img, y + h - my)
-                        if x2 > x1 and y2 > y1:
-                            face_roi = gray[y1:y2, x1:x2]
-                            break
-            except Exception:
-                pass
-
-        if face_roi is None or face_roi.size == 0:
-            face_roi = gray[h_img//4:3*h_img//4, w_img//4:3*w_img//4]
+            return None, 0, {}, "No clear face detected in the photo. Please center your face in good lighting and try again."
 
         # Match FERPlus preprocessing: crisp OpenCV bilinear resize when available, else PIL fallback
         try:
@@ -461,9 +487,9 @@ def analyze_emotion_fast(img_bytes):
         core_indices = [0, 1, 2, 3, 4]
         raw_scores = raw_out[0][core_indices]
 
-        # Standard Bayesian logit calibration for training set class imbalance (FERPlus prior shift)
+        # Bayesian logit prior-shift calibration (0.75 strength balances neutral bias while preserving sadness/anger/surprise)
         class_priors = np.array([4.04, 1.69, -0.26, 3.19, -0.20], dtype=np.float32)
-        calibrated_logits = raw_scores - 0.5 * class_priors
+        calibrated_logits = raw_scores - 0.75 * class_priors
 
         exp_s = np.exp(calibrated_logits - np.max(calibrated_logits))
         probs = exp_s / np.sum(exp_s)

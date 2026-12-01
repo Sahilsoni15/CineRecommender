@@ -14,7 +14,6 @@ secrets.toml
 
 # Local maintenance scripts
 prefetch_cache.py
-face_detection_yunet_*.onnx
 
 # Virtual environments
 myenv/

@@ -390,41 +390,64 @@ def analyze_emotion_fast(img_bytes):
         engine, model = model_bundle
 
         try:
-            pil_img = Image.open(io.BytesIO(img_bytes))
+            from PIL import ImageOps
+            pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
             rgb = np.array(pil_img.convert('RGB'))
             gray = np.array(pil_img.convert('L'))
         except Exception:
             return None, 0, {}, "Could not decode captured photo."
 
-        # Detect face location accurately with face_recognition if available, else Haar cascade (if cv2 available), else center crop
+        h_img, w_img = gray.shape
+
+        # Detect face location accurately with face_recognition (HOG) if installed locally,
+        # else improved Haar cascade (largest face + histogram equalization), else center crop
         face_roi = None
         try:
             import face_recognition
             locs = face_recognition.face_locations(rgb)
             if locs:
-                top, right, bottom, left = locs[0]
-                face_roi = gray[top:bottom, left:right]
+                top, right, bottom, left = max(locs, key=lambda l: (l[2] - l[0]) * (l[1] - l[3]))
+                top, left = max(0, top), max(0, left)
+                bottom, right = min(h_img, bottom), min(w_img, right)
+                if bottom > top and right > left:
+                    face_roi = gray[top:bottom, left:right]
         except Exception:
             face_roi = None
 
         if face_roi is None or face_roi.size == 0:
             try:
                 import cv2
-                face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-                faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-                if len(faces) > 0:
-                    x, y, w, h = faces[0]
-                    face_roi = gray[y:y+h, x:x+w]
+                gray_eq = cv2.equalizeHist(gray)
+                min_face = max(50, min(h_img, w_img) // 10)
+                for cascade_name in ('haarcascade_frontalface_alt2.xml', 'haarcascade_frontalface_default.xml'):
+                    cascade_path = cv2.data.haarcascades + cascade_name
+                    if not os.path.exists(cascade_path):
+                        continue
+                    face_cascade = cv2.CascadeClassifier(cascade_path)
+                    faces = face_cascade.detectMultiScale(
+                        gray_eq, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
+                    )
+                    if len(faces) > 0:
+                        x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
+                        mx, my = int(w * 0.06), int(h * 0.04)
+                        x1, y1 = max(0, x + mx), max(0, y + my)
+                        x2, y2 = min(w_img, x + w - mx), min(h_img, y + h - my)
+                        if x2 > x1 and y2 > y1:
+                            face_roi = gray[y1:y2, x1:x2]
+                            break
             except Exception:
                 pass
 
         if face_roi is None or face_roi.size == 0:
-            h, w = gray.shape
-            face_roi = gray[h//4:3*h//4, w//4:3*w//4]
+            face_roi = gray[h_img//4:3*h_img//4, w_img//4:3*w_img//4]
 
-        # Resize to (64, 64) for FERPlus ONNX model using PIL
-        face_pil = Image.fromarray(face_roi).resize((64, 64), Image.Resampling.BILINEAR)
-        face_resized = np.array(face_pil, dtype=np.float32)
+        # Match FERPlus preprocessing: crisp OpenCV bilinear resize when available, else PIL fallback
+        try:
+            import cv2
+            face_resized = cv2.resize(face_roi, (64, 64), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        except Exception:
+            face_pil = Image.fromarray(face_roi).resize((64, 64), Image.Resampling.BILINEAR)
+            face_resized = np.array(face_pil, dtype=np.float32)
         face_input = np.expand_dims(np.expand_dims(face_resized, axis=0), axis=0)
 
         if engine == "ort":

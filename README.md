@@ -56,5 +56,4 @@ An AI-powered Movie Recommender web application built with **Streamlit**, combin
 
 Optimized for **Streamlit Community Cloud** (`share.streamlit.io`):
 - All repository files strictly under GitHub's 100 MB limit (`similarity_top1500.pkl`: ~89 MB, `emotion_model.onnx`: ~33 MB, `poster_cache.json`: ~5.3 MB).
-- `packages.txt` included for Linux system libraries (`cmake`, `build-essential`, `libgl1`, `libglib2.0-0`).
-- `requirements.txt` uses `opencv-python-headless` to prevent GUI library issues in cloud containers.
+- Pure binary Python wheels (`onnxruntime`, `opencv-python-headless`) — zero heavy `apt` or C++ compilation required.

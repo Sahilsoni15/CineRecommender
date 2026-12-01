@@ -317,34 +317,58 @@ def recommend_by_emotion(genres, n=5):
 # =============================================================
 # ⚡ ONNX LIGHTNING-FAST EMOTION DETECTION (0.3s, 0 TensorFlow)
 # =============================================================
+def _try_load_ort(model_path: str):
+    """Attempt to initialize an ONNX Runtime CPU session."""
+    import onnxruntime as ort
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    try:
+        sess = ort.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
+    except Exception:
+        sess = ort.InferenceSession(model_path)
+    return ("ort", sess)
+
 @st.cache_resource
 def _load_emotion_model_cached(model_path: str):
-    """Load emotion ONNX model using onnxruntime, with OpenCV DNN as resilient fallback."""
+    """Load emotion ONNX model using onnxruntime, OpenCV DNN, or self-healing install if missing."""
+    import sys, subprocess, importlib
     errors = []
+    missing_pkg = False
 
-    # Engine 1: ONNX Runtime (explicit CPU provider + conservative thread pool for Cloud containers)
+    # Engine 1: ONNX Runtime
     try:
-        import onnxruntime as ort
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 1
-        opts.inter_op_num_threads = 1
-        try:
-            sess = ort.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
-        except Exception:
-            sess = ort.InferenceSession(model_path)
-        return ("ort", sess)
+        return _try_load_ort(model_path)
     except Exception as e:
+        if isinstance(e, ModuleNotFoundError):
+            missing_pkg = True
         errors.append(f"onnxruntime: {e}")
 
-    # Engine 2: OpenCV DNN ONNX loader (produces identical logits without onnxruntime C++ binary)
+    # Engine 2: OpenCV DNN ONNX loader
     try:
         import cv2
         net = cv2.dnn.readNetFromONNX(model_path)
         return ("cv2", net)
     except Exception as e:
+        if isinstance(e, ModuleNotFoundError):
+            missing_pkg = True
         errors.append(f"opencv-dnn: {e}")
 
-    raise RuntimeError(" | ".join(errors))
+    # Engine 3: Self-heal if container started without installing requirements.txt
+    if missing_pkg:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "onnxruntime"],
+                capture_output=True, text=True, timeout=90
+            )
+            if proc.returncode == 0:
+                importlib.invalidate_caches()
+                return _try_load_ort(model_path)
+            errors.append(f"pip: {(proc.stderr or proc.stdout).strip()[:200]}")
+        except Exception as e:
+            errors.append(f"pip: {e}")
+
+    raise RuntimeError(f"Python {sys.version.split()[0]} -> " + " | ".join(errors))
 
 def get_emotion_model():
     model_path = os.path.join(base_dir, 'emotion_model.onnx')
@@ -366,65 +390,41 @@ def analyze_emotion_fast(img_bytes):
         engine, model = model_bundle
 
         try:
-            from PIL import ImageOps
-            pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(img_bytes)))
+            pil_img = Image.open(io.BytesIO(img_bytes))
             rgb = np.array(pil_img.convert('RGB'))
             gray = np.array(pil_img.convert('L'))
         except Exception:
             return None, 0, {}, "Could not decode captured photo."
 
-        h_img, w_img = gray.shape
-
-        # Detect face location accurately with face_recognition (HOG) if available,
-        # else improved Haar cascade (largest face + histogram equalization), else center crop
+        # Detect face location accurately with face_recognition if available, else Haar cascade (if cv2 available), else center crop
         face_roi = None
         try:
             import face_recognition
             locs = face_recognition.face_locations(rgb)
             if locs:
-                top, right, bottom, left = max(locs, key=lambda l: (l[2] - l[0]) * (l[1] - l[3]))
-                top, left = max(0, top), max(0, left)
-                bottom, right = min(h_img, bottom), min(w_img, right)
-                if bottom > top and right > left:
-                    face_roi = gray[top:bottom, left:right]
+                top, right, bottom, left = locs[0]
+                face_roi = gray[top:bottom, left:right]
         except Exception:
             face_roi = None
 
         if face_roi is None or face_roi.size == 0:
             try:
                 import cv2
-                gray_eq = cv2.equalizeHist(gray)
-                min_face = max(50, min(h_img, w_img) // 10)
-                for cascade_name in ('haarcascade_frontalface_alt2.xml', 'haarcascade_frontalface_default.xml'):
-                    cascade_path = cv2.data.haarcascades + cascade_name
-                    if not os.path.exists(cascade_path):
-                        continue
-                    face_cascade = cv2.CascadeClassifier(cascade_path)
-                    faces = face_cascade.detectMultiScale(
-                        gray_eq, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face)
-                    )
-                    if len(faces) > 0:
-                        x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
-                        # Slight inset aligns wider Haar box closely with HOG facial crop
-                        mx, my = int(w * 0.06), int(h * 0.04)
-                        x1, y1 = max(0, x + mx), max(0, y + my)
-                        x2, y2 = min(w_img, x + w - mx), min(h_img, y + h - my)
-                        if x2 > x1 and y2 > y1:
-                            face_roi = gray[y1:y2, x1:x2]
-                            break
+                face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+                faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+                if len(faces) > 0:
+                    x, y, w, h = faces[0]
+                    face_roi = gray[y:y+h, x:x+w]
             except Exception:
                 pass
 
         if face_roi is None or face_roi.size == 0:
-            face_roi = gray[h_img//4:3*h_img//4, w_img//4:3*w_img//4]
+            h, w = gray.shape
+            face_roi = gray[h//4:3*h//4, w//4:3*w//4]
 
-        # Match FERPlus preprocessing: crisp OpenCV bilinear resize when available, else PIL fallback
-        try:
-            import cv2
-            face_resized = cv2.resize(face_roi, (64, 64), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-        except Exception:
-            face_pil = Image.fromarray(face_roi).resize((64, 64), Image.Resampling.BILINEAR)
-            face_resized = np.array(face_pil, dtype=np.float32)
+        # Resize to (64, 64) for FERPlus ONNX model using PIL
+        face_pil = Image.fromarray(face_roi).resize((64, 64), Image.Resampling.BILINEAR)
+        face_resized = np.array(face_pil, dtype=np.float32)
         face_input = np.expand_dims(np.expand_dims(face_resized, axis=0), axis=0)
 
         if engine == "ort":
